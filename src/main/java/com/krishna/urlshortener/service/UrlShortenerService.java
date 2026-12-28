@@ -6,8 +6,6 @@ import com.krishna.urlshortener.exception.UrlNotFoundException;
 import com.krishna.urlshortener.repository.UrlMappingRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.annotation.Async;
-import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.stereotype.Service;
 
 import java.security.SecureRandom;
@@ -28,7 +26,6 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Service
 @RequiredArgsConstructor
-@EnableAsync
 public class UrlShortenerService {
 
     private final UrlMappingRepository repository;
@@ -44,8 +41,9 @@ public class UrlShortenerService {
     private static final int SHORT_CODE_LENGTH = 7;
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    // In-memory cache: shortCode -> originalUrl
-    private final ConcurrentHashMap<String, String> cache = new ConcurrentHashMap<>();
+    // Cache both the destination and its expiration time.
+    private record CachedLink(String originalUrl, LocalDateTime expiresAt) {}
+    private final ConcurrentHashMap<String, CachedLink> cache = new ConcurrentHashMap<>();
 
     /**
      * Creates a new short URL.
@@ -62,7 +60,7 @@ public class UrlShortenerService {
                 .build();
 
         repository.save(mapping);
-        cache.put(shortCode, originalUrl);
+        cache.put(shortCode, new CachedLink(originalUrl, mapping.getExpiresAt()));
 
         return mapping;
     }
@@ -71,29 +69,35 @@ public class UrlShortenerService {
      * Resolves a short code to its original URL.
      * Checks the in-memory cache first, falls back to the database.
      */
-   @Transactional
-public String resolveUrl(String shortCode) {
-        String cached = cache.get(shortCode);
+    @Transactional
+    public String resolveUrl(String shortCode) {
+        CachedLink cached = cache.get(shortCode);
         if (cached != null) {
+            if (!cached.expiresAt().isAfter(LocalDateTime.now())) {
+                cache.remove(shortCode, cached);
+                throw new UrlNotFoundException(shortCode);
+            }
             incrementClick(shortCode);
-            return cached;
+            return cached.originalUrl();
         }
 
         UrlMapping mapping = repository.findByShortCode(shortCode)
                 .orElseThrow(() -> new UrlNotFoundException(shortCode));
 
-        cache.put(shortCode, mapping.getOriginalUrl());
-       incrementClick(shortCode);
+        if (!mapping.getExpiresAt().isAfter(LocalDateTime.now())) {
+            throw new UrlNotFoundException(shortCode);
+        }
+        cache.put(shortCode, new CachedLink(mapping.getOriginalUrl(), mapping.getExpiresAt()));
+        incrementClick(shortCode);
         return mapping.getOriginalUrl();
     }
 
     /**
-     * Updates the click count on a background thread so redirects
-     * aren't slowed down waiting for a database write.
+     * Updates the click count atomically within the redirect transaction.
      */
-public void incrementClick(String shortCode) {
-    repository.incrementClickCount(shortCode);
-}
+    public void incrementClick(String shortCode) {
+        repository.incrementClickCount(shortCode);
+    }
 
     /**
      * Returns the most recently created links, for display on the homepage.
